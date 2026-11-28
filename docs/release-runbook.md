@@ -125,7 +125,7 @@ apply 已完成再移标记（**顺序不许反**），移完复核远端值。
 | 步 | 做什么 | 谁做 | 接口 |
 |---|---|---|---|
 | ① | 建扫码任务，拿 `task_id` 与二维码 | 我们（也可由用户自己在管理页点「微信扫码登录」，由页面建任务） | `POST /api/wx-login/tasks`（body 可带 `app_id=wx5306c5978fdb76e4`） |
-| ② | 打开二维码给用户扫 | **只有用户** | 二维码在管理页 `https://farm.svc.lan.breaker.host/`；也可取 `GET /api/wx-login/tasks/<task_id>/qr`（JPEG） |
+| ② | 打开二维码给用户扫 | **只有用户** | 二维码在管理页 `https://farm.svc.lan.breaker.host/`（该入口先过 Pocket ID SSO）；也可取 `GET /api/wx-login/tasks/<task_id>/qr`（JPEG） |
 | ③ | 检测扫描状态并确认 | 我们 | 轮询 `GET /api/wx-login/tasks/<task_id>/status`（`waiting` → `scanned` → `authorized`）→ `POST /api/wx-login/tasks/<task_id>/confirm` |
 | ④ | 取一次性 Code | 我们 | `POST /api/wx-login/tasks/<task_id>/code` → `{openid, app_id, code, nickname}` |
 | ⑤ | 写进账号 1 并启动 | 我们 | `POST /api/accounts` body `{"id":"1","name":"breaker","code":"<新Code>"}`（`name` 必填；带 `id` 才不会走「按备注重登」分支）→ `POST /api/accounts/1/start` |
@@ -135,7 +135,8 @@ apply 已完成再移标记（**顺序不许反**），移完复核远端值。
   重新登录，并按 1Password 条目 `uy6lwd7pgnzj67kuneesupytee/password` 的 Rotation 更新条目。
   **token 不进命令行参数**：用 `curl -K -` 从 stdin 读配置头。
 - 步⑤若账号本来就在运行，`POST /api/accounts` 会自动重启它，不必再单独 start。
-- 管理页（`web/src/components/AccountModal.vue`）自带 ①③④⑤ 的完整实现，用户也可以全程自己在页面上做完；
+- 管理页（`web/src/components/AccountModal.vue`）自带 ①③④⑤ 的完整实现，用户也可以全程自己在页面上做完
+  （走「添加账号 → 微信扫码登录」；扫码任务由页面创建，**同样受 110 秒 TTL 约束**）；
   那样我们只做 ⑥。**但步⑥不能省。**
 - 账号 2 不动：任何一步都不要用账号 2 的 id。
 
