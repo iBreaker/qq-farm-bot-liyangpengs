@@ -1,5 +1,31 @@
 # Changelog
 
+## 2026-11-29
+
+- Fix friend-side stealing: `core/src/services/friend/api.ts` `stealHarvest` sent
+  `is_all: true`, so the request covered the friend's whole farm; one immature or
+  fruitless land made the whole batch fail (`code=1001040 果实被人摘走`) and the
+  per-land fallback retries still carried `is_all: true`, so every visit returned
+  receipts but no yield. Friend branch now sends `is_all: false`; the own-farm
+  harvest path (`core/src/services/farm/api.ts`) intentionally keeps `is_all: true`.
+- Guard test `core/tests/friend-steal-is-all.test.js` decodes the real emitted
+  request: friend branch must carry `is_all=false`, own-farm must stay `is_all=true`
+  (mutation-verified both ways). Core suite 306/306 passed; `npx tsc` rc=0.
+- Released 02:08 CST as image `qq-farm-bot:20261129-56cccd9-steal-isall-amd64`
+  (ops-config-file `system/linux02-qq-farm-bot/compose.yaml`, image line only,
+  commit `4610910`, deploy run `20261129-020208-4610910`); previous image
+  `qq-farm-bot:20261123-564a878-illustrated-amd64` kept on Linux02 for rollback.
+  Container healthy after apply.
+- Consequence of the container recreate: account 1 stopped (`core/client.ts` boots
+  with `autoStartAccounts:false`) and the previous one-time WeChat Code was already
+  consumed, so the account has been offline since 2026-11-29 02:06:21 CST. The
+  stored `login_buffer` no longer authenticates (server rejects the ticket at the
+  ManualAuth layer, error code -10), so recovery requires the user to scan a QR
+  code. **The account was not back online when this entry was written.**
+- Recovery procedure, its hard limits (110 s QR task TTL, `/code` does not return
+  `login_buffer`) and the next release's scope are written in
+  [release runbook](docs/release-runbook.md).
+
 ## 2026-11-23
 
 - Combine upstream `01d6ce9` (ranch improvements) with PR #180 farm illustrated
