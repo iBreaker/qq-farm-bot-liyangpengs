@@ -12,6 +12,8 @@ linux02 上 `qq-farm-bot` 容器的发布：从源码到镜像、制品、ops �
    微信平台的 Code 是一次性的：上一次会话结束时它就已被消费，重启后拿它去连会被服务端拒
    （日志：`连接被拒绝，可能需要更新 Code` + `不再使用旧 Code 重连 (ws_error, code=400, phase=connecting)`）。
    ⇒ **每次发布都必须补一次「新 Code + 启动账号 1」**，不能只看容器健康就收工。
+   补 Code 的路径与「谁做」见下面「账号恢复」一节：**当前唯一可用路径是用户扫码**
+   （扫码任务 TTL 110 秒）⇒ 要发布就**先约好用户在旁边**，别发布完了才想起来要扫码。
 
 2. **发布检查单的最后一条是「账号 1 在线」。**
    容器 `healthy` 只说明管理 API 在，**不代表农场会话在线**。验收要读
@@ -113,17 +115,66 @@ apply 已完成再移标记（**顺序不许反**），移完复核远端值。
 ## 账号恢复（补新 Code）
 
 前提：容器已健康，但账号 1 没连上（见硬规则 1）。
+**本节不会自己联系用户**——叫醒用户的时机由协调方决定。
 
-1. 从 1Password `AI` 取微信登录中间凭据：`op://AI/e6lbpk5xcmdfar4rfs5k4r7mim` 的
-   `login_buffer` 与 `app_id`（**只经 stdin 传给进程，不进命令行参数、不回显、不入日志/仓库**）。
+### 路径 A：扫码重登（当前唯一可用路径）
+
+**时限**：扫码任务 TTL 只有 **110 秒**（`core/src/controllers/admin/wx-login-routes.ts` 的
+`TASK_TTL_MS = 110_000`）⇒ 建任务到用户扫完必须在这 110 秒内；超时任务作废，要重建。
+
+| 步 | 做什么 | 谁做 | 接口 |
+|---|---|---|---|
+| ① | 建扫码任务，拿 `task_id` 与二维码 | 我们（也可由用户自己在管理页点「微信扫码登录」，由页面建任务） | `POST /api/wx-login/tasks`（body 可带 `app_id=wx5306c5978fdb76e4`） |
+| ② | 打开二维码给用户扫 | **只有用户** | 二维码在管理页 `https://farm.svc.lan.breaker.host/`；也可取 `GET /api/wx-login/tasks/<task_id>/qr`（JPEG） |
+| ③ | 检测扫描状态并确认 | 我们 | 轮询 `GET /api/wx-login/tasks/<task_id>/status`（`waiting` → `scanned` → `authorized`）→ `POST /api/wx-login/tasks/<task_id>/confirm` |
+| ④ | 取一次性 Code | 我们 | `POST /api/wx-login/tasks/<task_id>/code` → `{openid, app_id, code, nickname}` |
+| ⑤ | 写进账号 1 并启动 | 我们 | `POST /api/accounts` body `{"id":"1","name":"breaker","code":"<新Code>"}`（`name` 必填；带 `id` 才不会走「按备注重登」分支）→ `POST /api/accounts/1/start` |
+| ⑥ | 回读四项（见下） | 我们 | — |
+
+- 管理 API 要 `x-admin-token`；token 是内存态，应用重启后 401 ⇒ 先 `POST /api/login`
+  重新登录，并按 1Password 条目 `uy6lwd7pgnzj67kuneesupytee/password` 的 Rotation 更新条目。
+  **token 不进命令行参数**：用 `curl -K -` 从 stdin 读配置头。
+- 步⑤若账号本来就在运行，`POST /api/accounts` 会自动重启它，不必再单独 start。
+- 管理页（`web/src/components/AccountModal.vue`）自带 ①③④⑤ 的完整实现，用户也可以全程自己在页面上做完；
+  那样我们只做 ⑥。**但步⑥不能省。**
+- 账号 2 不动：任何一步都不要用账号 2 的 id。
+
+### 步⑥ 回读四项，缺一不可
+
+1. `/api/status`：`connection.connected=true` 与 `level`；
+2. `/api/lands`：地块状态；
+3. bot 日志里的 `登录成功: Breaker (Lv…)`（原文照抄）；
+4. **离线期间到期的地块是不是真被服务端清掉了**——恢复后读 `/api/lands`，看那些地块是不是空的。
+   **没有证据就写「未取证」，不要写「补回来了」。**
+
+另按既有纪律：恢复后第一件事是**重读 `/api/bag` 与 `/api/lands`**（离线前的背包/地块记忆不能沿用），
+并复核离线期间漏掉的例行项（每日任务 / 分享 / 商城免费礼包 / 会员 / 月卡 / 邮箱奖励 / 化肥购买检查）。
+
+### 凭据处置
+
+新 Code 是一次性的：只经 stdin 或 0600 临时文件传给进程，不进命令行参数、不回显、
+不入日志/记录/仓库；用完即删。
+
+### 路径 B：用库里旧的 `login_buffer` 离线签发 Code —— **已实证失效，别再试**
+
+1. 从 1Password `AI` 取 `op://AI/e6lbpk5xcmdfar4rfs5k4r7mim` 的 `login_buffer` 与 `app_id`
+   （只经 stdin 传给进程）。
 2. 在 linux02 容器里调既有模块签发新 Code：
-   `require('/app/core/dist/services/wx-login/native-protocol.js').getNativeWxLoginCode(loginBuffer, appId)`
-   ⇒ 返回 32 位 Code。**签发可能很慢**（每次目标连接超时 30 s、最多试 6 个目标），
-   给足超时；失败就换台机器用同一份 `core/dist` 编译产物再试，**不要连续重登**。
-3. 用管理 API 更新账号 1 的 `code`，再 `POST /api/accounts/1/start`。
-4. 回读：`/api/status` 的 `connected=true`、`/api/lands` 的地块状态、日志里的
-   `登录成功: Breaker (Lv…)`。
-5. 新 Code 用完即删（临时文件 0600），不进任何日志、记录或仓库。
+   `require('/app/core/dist/services/wx-login/native-protocol.js').getNativeWxLoginCode(loginBuffer, appId)`。
+3. 用管理 API 更新账号 1 的 `code`，再 `POST /api/accounts/1/start`（同路径 A 步⑤⑥）。
+
+**2026-11-29 02:50 CST 实测失败**：linux02 容器内与 linux01 本地（同一份 `core/dist` 编译产物）
+两条路都是 `ManualAuth rejected: code=0 message=`（每个 ip:port 目标都如此）⇒
+库里的 `login_buffer` 已不能通过鉴权。**不要在这条路上连续重试**，要走路径 A。
+
+### 已知限制（2026-11-29）
+
+1. **管理 API 不返回 `login_buffer`**：`/code` 只回 `{openid, app_id, code, nickname}`；
+   `login_buffer` 只存在于服务进程内存（`session.loginBuffer`，`destroy()` 时清空）。
+   ⇒ 扫码恢复之后，1Password 条目里的 `login_buffer` **仍是旧的**；要刷新它必须改源码
+   （在 `/code` 响应里加 `loginBuffer`），而改源码 = 一次发布 = 一次容器重建 = 又一次掉线
+   ⇒ 要刷新它，就得**在发布前就把「补 Code」排进那次发布**，而不是发布完了再补。
+2. 扫码任务 110 秒 TTL ⇒ 恢复窗口很短，别在半夜建好任务再等用户。
 
 ## 回退
 
