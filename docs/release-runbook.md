@@ -44,6 +44,20 @@ linux02 上 `qq-farm-bot` 容器的发布：从源码到镜像、制品、ops �
    就把它排进**下一次会重建容器的发布**里，和补 Code 同一次做完；
    **不要为了刷新它单独发一次**（那会再掉一次线）。
 
+## 下一次 farm 发布的范围（2026-11-29 Sextant 定，合并做，不许拆）
+
+这一次发布里**一起**做完下面四件事（分两次做就会掉两次线）：
+
+1. **在 `/code` 响应里加 `loginBuffer`** —— 让 login_buffer 能被刷新、能存回 1Password
+   （现在 `/code` 只回 `{openid, app_id, code, nickname}`，库里那份永远是旧的）。
+2. **失败分支关 socket** —— `getNativeWxLoginCode` 抛错时没 `close()`，单独跑它进程不退出。
+3. **补新 Code（或用刷新出来的 login_buffer 签发）→ 更新账号 1 → 启动 → 回读在线**
+   （= 硬规则 7 的顺序）。
+4. **把离线期漏掉的例行项补做**（每日任务 / 分享 / 免费礼包 / 会员 / 月卡 / 邮箱奖励 / 化肥购买检查）——
+   能补的补，**补不了的写「已过期不可补」**。
+
+**不为刷新 login_buffer 单独发一次**：那会再掉一次线，而这一波作物已经错过边界。
+
 ## 步骤
 
 ### 0. 边界与准备
@@ -146,6 +160,18 @@ apply 已完成再移标记（**顺序不许反**），移完复核远端值。
   （走「添加账号 → 微信扫码登录」；扫码任务由页面创建，**同样受 110 秒 TTL 约束**）；
   那样我们只做 ⑥。**但步⑥不能省。**
 - 账号 2 不动：任何一步都不要用账号 2 的 id。
+
+**整条链已做成一条命令**（Linux01 `~/.local/lib/qq-farm-operations/recover_account.py`，
+源在 qq-farm 仓 `operations/recover_account.py`）：
+
+```sh
+python3 ~/.local/lib/qq-farm-operations/recover_account.py run --mode A
+# A = 二维码开到 M4 屏幕；B = 写进 NAS 共享 transfers/；C = LAN 内临时 http（打印链接）
+```
+
+它按 ①→⑥ 走完整条链（投递二维码 → 轮询扫码 → confirm → 取 Code → 只更新账号 1 → start → 回读四项）；
+Code 只经 0600 临时文件、用完即删；账号 2 不碰；无任何购买路径。
+**先让用户把接收通道准备好，再跑这一条**（110 秒窗口）。
 
 ### 步⑥ 回读四项，缺一不可
 
