@@ -25,6 +25,27 @@
 - Recovery procedure, its hard limits (110 s QR task TTL, `/code` does not return
   `login_buffer`) and the next release's scope are written in
   [release runbook](docs/release-runbook.md).
+- Two items of that next-release scope are now implemented but **not released**
+  (they must ship in the same release as the account restore):
+  - `POST /api/wx-login/tasks/:id/code` also returns `login_buffer`
+    (`core/src/controllers/admin/wx-login-routes.ts`), so the recovery helper can
+    store a fresh ticket back into 1Password instead of replaying a stale one.
+    Guard test `core/tests/wx-login-code-login-buffer.test.js` drives the whole
+    task → poll → confirm → code flow and asserts the field is returned.
+  - `getNativeWxLoginCode` now closes its socket on every path: the MMTLS
+    handshake and the ShortLink request were only closed on success, so a failure
+    left the connection open and the process never exited. Guard test
+    `core/tests/native-protocol-socket-cleanup.test.js` fails a handshake against
+    a local fake MMTLS server and asserts the client socket was destroyed.
+  - Both guard tests were run against the unpatched code first (they went red for
+    the intended reason) and against the patched code afterwards (green). Core
+    suite 308/308, `tsc` rc=0.
+- Item 4 of that scope — making up the routine items missed while the account was
+  offline — is already satisfied by the 07:30–08:30 rounds: every routine item
+  reports `doneToday=true` except the mailbox reward (邮箱奖励), which unlocks at
+  10:00 CST. **Nothing turned out to be past its window.**
+- Item 3 — refresh the Code, update account 1, start it, read the state back —
+  still needs **one user QR scan**, so the release needs a coordinated window.
 
 ## 2026-11-23
 
