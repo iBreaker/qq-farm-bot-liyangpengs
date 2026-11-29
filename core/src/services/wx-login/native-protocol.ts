@@ -103,8 +103,9 @@ export async function getNativeWxLoginCode(loginBuffer: string, appId: string): 
     let session: Session | undefined;
     const failures: string[] = [];
     for (const t of (await targets('long')).slice(0, 6)) {
+        let client: Awaited<ReturnType<typeof socket>> | undefined;
         try {
-            const c = await socket(t.ip, t.port);
+            const c = client = await socket(t.ip, t.port);
             const a = ecdh(); const b = ecdh(); const hello = ch(a.pub, b.pub);
             await c.send(rec(0x16, hello));
             const sh = await c.take();
@@ -137,10 +138,11 @@ export async function getNativeWxLoginCode(loginBuffer: string, appId: string): 
                     const ar = await c.take(); const auth = parseShort(gcm(appKeys.sk, appKeys.si, rxSeq++, ar.type, ar.body, true)); const s = parseManual(auth.body, h.temp);
                     const tickets = certHash ? ticketEntries.filter(entry => entry[0] === 1).map(ticket => ({ psk: expand(secret, 'PSK_ACCESS', certHash!, 32), ticket })) : [];
                     if (!s.sendKey || !s.recvKey || !s.uin || !tickets.length) throw new Error('ManualAuth did not return a usable session');
-                    session = { ...s, deviceId: device, hostAppId: host, ...tickets[0] }; c.close(); break;
+                    session = { ...s, deviceId: device, hostAppId: host, ...tickets[0] }; break;
                 }
             }
         } catch (error: any) { failures.push(`${t.ip}:${t.port} ${String(error?.message || error).slice(0, 120)}`); }
+        finally { client?.close(); }
         if (session) break;
     }
     if (!session) throw new Error(`Unable to establish WeChat protocol session: ${failures.join('; ') || 'no HTTPDNS target succeeded'}`);
@@ -155,40 +157,41 @@ export async function getNativeWxLoginCode(loginBuffer: string, appId: string): 
         const body = Buffer.concat([rec(0x19, hello), rec(0x19, gcm(ek.key, ek.iv, 1, 0x19, type8)), rec(0x17, gcm(ek.key, ek.iv, 2, 0x17, env)), rec(0x15, gcm(ek.key, ek.iv, 3, 0x15, Buffer.from([0, 0, 0, 3, 0, 1, 1])))]);
         const requestHead = `POST /mmtls/${ts.toString(16).padStart(8, '0')} HTTP/1.0\r\nAccept: */*\r\nCache-Control: no-cache\r\nConnection: close\r\nContent-Length: ${body.length}\r\nContent-Type: application/octet-stream\r\nHost: shortcloud.weixin.com\r\nUpgrade: mmtls\r\nUser-Agent: MicroMessenger Client\r\nX-Online-Host: shortcloud.weixin.com\r\n\r\n`;
         const c = await socket(target.ip, target.port, 8000);
-        const chunks: Buffer[] = [];
-        c.s.on('data', chunk => chunks.push(Buffer.from(chunk)));
-        await c.send(Buffer.concat([U8(requestHead), body]));
-        await new Promise<void>(resolve => { c.s.on('end', resolve); setTimeout(resolve, 8000); });
-        c.close();
-        const raw = Buffer.concat(chunks);
-        const headerEnd = raw.indexOf('\r\n\r\n');
-        if (headerEnd < 0) throw new Error('ShortLink returned an invalid HTTP response');
-        const responseRecords = records(raw.subarray(headerEnd + 4));
-        const serverHello = responseRecords.find(record => record.type === 0x16)?.body;
-        const appData = responseRecords.find(record => record.type === 0x17)?.body;
-        if (!serverHello || !appData) throw new Error('ShortLink response missing ServerHello/AppData');
-        const transcripts = [Buffer.concat([hello, serverHello]), Buffer.concat([hello, type8, serverHello]), Buffer.concat([hello, serverHello, type8])];
-        for (const transcript of transcripts) {
-            const hk = oneWayKeys(session!.psk, 'handshake key expansion', crypto.createHash('sha256').update(transcript).digest());
-            for (const seq of [2, 1, 3]) {
-                try {
-                    const decrypted = gcm(hk.key, hk.iv, seq, 0x17, appData, true);
-                    const candidates: Buffer[] = [decrypted];
-                    try { candidates.unshift(parseShort(decrypted).body); } catch {}
-                    for (const candidate of candidates) {
-                        for (let offset = 0; offset < Math.min(220, candidate.length); offset++) {
-                            try {
-                                const plain = lz4(unlayout(session!.recvKey, candidate.subarray(offset)));
-                                const outer = pbf(plain); const inner = pbf(requiredField(outer, 2, 'wx.login response field 2'));
-                                const code = inner.get(3);
-                                if (Buffer.isBuffer(code) && code.length) return code.toString();
-                            } catch {}
+        try {
+            const chunks: Buffer[] = [];
+            c.s.on('data', chunk => chunks.push(Buffer.from(chunk)));
+            await c.send(Buffer.concat([U8(requestHead), body]));
+            await new Promise<void>(resolve => { c.s.on('end', resolve); setTimeout(resolve, 8000); });
+            const raw = Buffer.concat(chunks);
+            const headerEnd = raw.indexOf('\r\n\r\n');
+            if (headerEnd < 0) throw new Error('ShortLink returned an invalid HTTP response');
+            const responseRecords = records(raw.subarray(headerEnd + 4));
+            const serverHello = responseRecords.find(record => record.type === 0x16)?.body;
+            const appData = responseRecords.find(record => record.type === 0x17)?.body;
+            if (!serverHello || !appData) throw new Error('ShortLink response missing ServerHello/AppData');
+            const transcripts = [Buffer.concat([hello, serverHello]), Buffer.concat([hello, type8, serverHello]), Buffer.concat([hello, serverHello, type8])];
+            for (const transcript of transcripts) {
+                const hk = oneWayKeys(session!.psk, 'handshake key expansion', crypto.createHash('sha256').update(transcript).digest());
+                for (const seq of [2, 1, 3]) {
+                    try {
+                        const decrypted = gcm(hk.key, hk.iv, seq, 0x17, appData, true);
+                        const candidates: Buffer[] = [decrypted];
+                        try { candidates.unshift(parseShort(decrypted).body); } catch {}
+                        for (const candidate of candidates) {
+                            for (let offset = 0; offset < Math.min(220, candidate.length); offset++) {
+                                try {
+                                    const plain = lz4(unlayout(session!.recvKey, candidate.subarray(offset)));
+                                    const outer = pbf(plain); const inner = pbf(requiredField(outer, 2, 'wx.login response field 2'));
+                                    const code = inner.get(3);
+                                    if (Buffer.isBuffer(code) && code.length) return code.toString();
+                                } catch {}
+                            }
                         }
-                    }
-                } catch {}
+                    } catch {}
+                }
             }
-        }
-        throw new Error('ShortLink AppData decrypt/parse failed');
+            throw new Error('ShortLink AppData decrypt/parse failed');
+        } finally { c.close(); }
     };
     let last: Error | undefined; for (const t of await targets('short')) try { return await early(t); } catch (e: any) { last = e; } throw last || new Error('Unable to request wx.login code');
 }
