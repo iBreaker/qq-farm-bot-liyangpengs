@@ -261,6 +261,21 @@ const RECONNECT_WINDOW_MS = 60 * 60_000;
 const RECONNECT_MAX_ATTEMPTS = 5;
 const RECONNECT_PAUSE_MS = 30 * 60_000;
 
+/** 掉线重登两次尝试之间的最大间隔：翻倍退避但封顶 10 分钟，避免把上游打满。 */
+const RECONNECT_RETRY_MAX_DELAY_MS = 10 * 60_000;
+
+/**
+ * 掉线重登的尝试间隔：第一次按配置时长，之后翻倍，封顶 10 分钟。
+ *
+ * 取 Code / 滚令牌都是打上游的调用。上游抖动时连打只会更快耗尽额度，
+ * 翻倍让下一次落在上游恢复之后；总次数仍受一小时 5 次的闸门约束。
+ */
+function reconnectRetryDelay(baseDelayMs: number, attempt: number): number {
+    const base = Math.max(1, Number(baseDelayMs) || 60_000);
+    const scaled = base * Math.pow(2, Math.max(0, attempt - 1));
+    return Math.min(Math.round(scaled), RECONNECT_RETRY_MAX_DELAY_MS);
+}
+
 interface ReconnectState {
     windowStart: number;
     attempts: number;
@@ -268,6 +283,29 @@ interface ReconnectState {
 }
 
 const reconnectStates = new Map<string, ReconnectState>();
+
+/**
+ * 最近一次掉线重登的失败原因。
+ *
+ * needsRescan=true 表示服务端已经吊销授权（换 Code 被拒），这时再自动重试
+ * 只是白打上游，必须交给用户重新扫码；其余失败（fetch failed、超时等）都是
+ * 瞬时问题，应当退避后继续自愈。
+ */
+interface ReconnectFailure {
+    needsRescan: boolean;
+    error: string;
+    at: number;
+}
+
+const reconnectFailures = new Map<string, ReconnectFailure>();
+
+function noteReconnectFailure(accountId: string, failure: { needsRescan?: boolean; error?: string }): void {
+    reconnectFailures.set(String(accountId), {
+        needsRescan: !!failure.needsRescan,
+        error: String(failure.error || ''),
+        at: Date.now(),
+    });
+}
 
 function reconnectStateOf(accountId: string, now: number): ReconnectState {
     const existing = reconnectStates.get(accountId);
@@ -325,6 +363,7 @@ async function refreshAndMaybeRestart(accountId: unknown, reason: 'offline' | 'm
             const needsRescan = !!result?.needsRescan;
             if (isPreflight) preflight.recordFailure(key, result?.error, now, credentialRemainingMs(account, now));
             recordAutomaticResult(key, reason, false, now);
+            noteReconnectFailure(key, { needsRescan, error: String(result?.error || '') });
             if (needsRescan) {
                 // 凭证已被吊销，但当前会话可能还活着：Go 的做法是降级成 session_only
                 // 继续跑，而不是立刻把账号判死。这里用告警而不是错误来表达这件事。
@@ -352,6 +391,7 @@ async function refreshAndMaybeRestart(accountId: unknown, reason: 'offline' | 'm
                 ? `账号 ${accountName} 微信授权已续期（仅滚动令牌，连接保持不变）`
                 : `账号 ${accountName} 微信授权已续期`);
         log('系统', message, { accountId: key, accountName, reason });
+        reconnectFailures.delete(key);
         if (isPreflight) preflight.recordSuccess(key, now);
         recordAutomaticResult(key, reason, true, now);
         addAccountLog(isPreflight ? 'auto_code_preflight' : 'auto_code_refresh', message, key, accountName, { reason });
@@ -380,6 +420,7 @@ async function refreshAndMaybeRestart(accountId: unknown, reason: 'offline' | 'm
         const message = String((error && error.message) || error || '未知错误');
         if (isPreflight) preflight.recordFailure(key, error, now, credentialRemainingMs(account, now));
         recordAutomaticResult(key, reason, false, now);
+        noteReconnectFailure(key, { needsRescan: false, error: message });
         log('错误', `账号 ${accountName} 续期异常：${message}`, { accountId: key, accountName, reason });
         addAccountLog(
             isPreflight ? 'auto_code_preflight_failed' : 'auto_code_refresh_failed',
@@ -434,6 +475,101 @@ function tick(): void {
         });
 }
 
+/**
+ * 排一次掉线重登（可递归重排）。
+ *
+ * 2026-12-05 生产实况：一次瞬时网络失败（fetch failed）之后，旧实现只把状态写成
+ * 「已掉线」就结束 —— 定时器条目已删、没有任何地方再排下一次，账号会永久停住等人工，
+ * 而此时凭据其实还有效（同一分钟手动 renew 就成功，随后 start 即登录成功）。
+ * 所以失败后必须区分两种情况：
+ *   - 授权被服务端吊销（needsRescan）⇒ 再自动重试只是白打上游，交给用户重新扫码；
+ *   - 其余失败（fetch failed、超时等）⇒ 退避后继续排下一次，状态保持「掉线重登中」。
+ * 总次数仍受一小时 5 次的闸门约束，不会变成死循环。
+ */
+function scheduleReconnectAttempt(key: string, reason: string, baseDelayMs: number, attempt: number): boolean {
+    const account = findAccount(key);
+    const accountName = nameOf(account, key);
+    if (!canRecoverAccount(account)) {
+        // 没有可用的免扫码凭证：重登必然失败，直接把原因写清楚，交给用户重新扫码。
+        log('系统', `账号 ${accountName} 掉线（${reason}），当前账号没有可免扫码恢复的凭证，需重新扫码或填写新 Code`, {
+            accountId: key,
+            accountName,
+            reason,
+        });
+        setAccountRuntimeState(key, 'offline');
+        return false;
+    }
+    const now = Date.now();
+    const slot = reserveReconnectSlot(key, now);
+    if (!slot.allowed) {
+        // 次数闸门挡住了自动重登，账号不会再被拉起 —— 「已掉线」，不是「等待重登」。
+        setAccountRuntimeState(key, 'offline');
+        if (slot.state === 'exhausted') {
+            log('错误', `账号 ${accountName} 一小时内已自动重登 ${slot.attempt} 次仍未稳定，暂停 ${Math.round(RECONNECT_PAUSE_MS / 60000)} 分钟；若持续失败请检查凭证或重新扫码`, {
+                accountId: key,
+                accountName,
+                reason,
+            });
+            addAccountLog('auto_reconnect_paused', `账号 ${accountName} 频繁掉线，自动重登暂停 ${Math.round(RECONNECT_PAUSE_MS / 60000)} 分钟`, key, accountName, { reason, attempts: slot.attempt });
+        }
+        else {
+            log('系统', `账号 ${accountName} 掉线（${reason}），自动重登处于暂停中，${Math.ceil(slot.remainingPauseMs / 60000)} 分钟后恢复`, {
+                accountId: key,
+                accountName,
+                reason,
+            });
+        }
+        return false;
+    }
+    const delayMs = reconnectRetryDelay(baseDelayMs, attempt);
+    log('系统', `账号 ${accountName} 掉线（${reason}），${Math.round(delayMs / 1000)} 秒后自动换 Code 重登（本次窗口第 ${slot.attempt} 次）`, {
+        accountId: key,
+        accountName,
+        reason,
+    });
+    // 等待期内账号确实不在跑，但会自己回来：面板显示「掉线重登，剩余 N 秒」，
+    // 而不是「已停止」（用户会误以为没在自愈而手动去点启动）。
+    setAccountRuntimeState(key, 'relogin_waiting', { reloginAt: now + delayMs });
+    const handle = setTimeout(() => {
+        offlineTimers.delete(key);
+        const latest = findAccount(key);
+        if (!latest || isRunning(key)) return;
+        addAccountLog('auto_reconnect', `账号 ${nameOf(latest, key)} 掉线后尝试自动重登`, key, nameOf(latest, key), { reason });
+        // 再兜一层 catch：refreshAndMaybeRestart 内部已经收口异常，这里是第二道保险。
+        // 裸 `void` 的拒绝在 Node 20 上按致命错误处理，会直接带走主进程。
+        void refreshAndMaybeRestart(key, 'offline')
+            .then((ok: boolean) => {
+                // 成功路径由 startWorker 写成「登录中」，这里不要抢着写。
+                if (ok) return;
+                // 失败：授权被吊销就停（要重新扫码），其余按退避继续排下一次。
+                const failure = reconnectFailures.get(key);
+                if (failure?.needsRescan) {
+                    setAccountRuntimeState(key, 'offline');
+                    log('错误', `账号 ${nameOf(latest, key)} 自动重登失败：授权已被服务端吊销，自动续期已停止，需要重新扫码`, {
+                        accountId: key,
+                        accountName: nameOf(latest, key),
+                        reason,
+                    });
+                    return;
+                }
+                scheduleReconnectAttempt(key, reason, baseDelayMs, attempt + 1);
+            })
+            .catch((error: any) => {
+                const failure = reconnectFailures.get(key);
+                if (failure?.needsRescan) {
+                    setAccountRuntimeState(key, 'offline');
+                    log('错误', `账号自动重登异常且授权已被服务端吊销：${String((error && error.message) || error)}，需要重新扫码`, { accountId: key, reason });
+                    return;
+                }
+                log('错误', `账号自动重登异常：${String((error && error.message) || error)}`, { accountId: key, reason });
+                scheduleReconnectAttempt(key, reason, baseDelayMs, attempt + 1);
+            });
+    }, delayMs);
+    if (typeof handle.unref === 'function') handle.unref();
+    offlineTimers.set(key, handle);
+    return true;
+}
+
 /** 账号掉线（断开 / 被踢下线 / 登录失败）时调用；按配置延时换 Code 并重启。 */
 function notifyAccountOffline(accountId: unknown, reason = 'offline'): void {
     const key = String(accountId);
@@ -464,59 +600,8 @@ function notifyAccountOffline(accountId: unknown, reason = 'offline'): void {
         }
         return;
     }
-
-    const now = Date.now();
-    const slot = reserveReconnectSlot(key, now);
-    if (!slot.allowed) {
-        // 次数闸门挡住了自动重登，账号不会再被拉起 —— 「已掉线」，不是「等待重登」。
-        setAccountRuntimeState(key, 'offline');
-        if (slot.state === 'exhausted') {
-            log('错误', `账号 ${accountName} 一小时内已自动重登 ${slot.attempt} 次仍未稳定，暂停 ${Math.round(RECONNECT_PAUSE_MS / 60000)} 分钟；若持续失败请检查凭证或重新扫码`, {
-                accountId: key,
-                accountName,
-                reason,
-            });
-            addAccountLog('auto_reconnect_paused', `账号 ${accountName} 频繁掉线，自动重登暂停 ${Math.round(RECONNECT_PAUSE_MS / 60000)} 分钟`, key, accountName, { reason, attempts: slot.attempt });
-        }
-        else {
-            log('系统', `账号 ${accountName} 掉线（${reason}），自动重登处于暂停中，${Math.ceil(slot.remainingPauseMs / 60000)} 分钟后恢复`, {
-                accountId: key,
-                accountName,
-                reason,
-            });
-        }
-        return;
-    }
-
-    const delayMs = Math.max(1, Number(config.offlineDelaySeconds) || 60) * 1000;
-    log('系统', `账号 ${accountName} 掉线（${reason}），${Math.round(delayMs / 1000)} 秒后自动换 Code 重登（本次窗口第 ${slot.attempt} 次）`, {
-        accountId: key,
-        accountName,
-        reason,
-    });
-    // 等待期内账号确实不在跑，但会自己回来：面板显示「掉线重登，剩余 N 秒」，
-    // 而不是「已停止」（用户会误以为没在自愈而手动去点启动）。
-    setAccountRuntimeState(key, 'relogin_waiting', { reloginAt: now + delayMs });
-    const handle = setTimeout(() => {
-        offlineTimers.delete(key);
-        const latest = findAccount(key);
-        if (!latest || isRunning(key)) return;
-        addAccountLog('auto_reconnect', `账号 ${nameOf(latest, key)} 掉线后尝试自动重登`, key, nameOf(latest, key), { reason });
-        // 再兜一层 catch：refreshAndMaybeRestart 内部已经收口异常，这里是第二道保险。
-        // 裸 `void` 的拒绝在 Node 20 上按致命错误处理，会直接带走主进程。
-        void refreshAndMaybeRestart(key, 'offline')
-            .then((ok: boolean) => {
-                // 换码失败就不会重启，账号停在这儿等人工处理：状态回落成「已掉线」。
-                // 成功路径由 startWorker 写成「登录中」，这里不要抢着写。
-                if (!ok) setAccountRuntimeState(key, 'offline');
-            })
-            .catch((error: any) => {
-                setAccountRuntimeState(key, 'offline');
-                log('错误', `账号自动重登异常：${String((error && error.message) || error)}`, { accountId: key, reason });
-            });
-    }, delayMs);
-    if (typeof handle.unref === 'function') handle.unref();
-    offlineTimers.set(key, handle);
+    const baseDelayMs = Math.max(1, Number(config.offlineDelaySeconds) || 60) * 1000;
+    scheduleReconnectAttempt(key, reason, baseDelayMs, 1);
 }
 
 function startWxKeepAlive(options: KeepAliveDeps = {}): void {
@@ -582,4 +667,7 @@ module.exports = {
     RECONNECT_WINDOW_MS,
     RECONNECT_MAX_ATTEMPTS,
     RECONNECT_PAUSE_MS,
+    RECONNECT_RETRY_MAX_DELAY_MS,
+    reconnectRetryDelay,
+    scheduleReconnectAttempt,
 };
